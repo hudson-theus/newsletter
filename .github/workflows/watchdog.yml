@@ -31,6 +31,10 @@ on:
         type: choice
         options: [due, am, pm]
         default: due
+      date:
+        description: Chicago date this run is for, YYYY-MM-DD (blank = whenever it runs)
+        type: string
+        default: ''
 
 permissions:
   contents: write   # the keepalive commit
@@ -58,6 +62,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IN_EDITION: ${{ inputs.edition }}
+          IN_DATE: ${{ inputs.date }}
           COMPASS_PAUSE: ${{ vars.COMPASS_PAUSE }}
         run: |
           set -uo pipefail
@@ -73,6 +78,14 @@ jobs:
           # and alerting about editions the owner switched off is noise.
           if [ "$COMPASS_PAUSE" = "true" ]; then
             echo "::notice::COMPASS_PAUSE is 'true' — the watchdog stands down."
+            echo "paused=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          # Queued past midnight: "today" is no longer the day it was sent to check,
+          # and a recovery would build tomorrow's edition. The Worker's own check
+          # has already sent the alert. (paused=true also silences "Say so".)
+          if [ -n "$IN_DATE" ] && [ "$IN_DATE" != "$TODAY" ]; then
+            echo "::warning::dispatched for $IN_DATE but started on $TODAY — standing down."
             echo "paused=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
@@ -143,7 +156,7 @@ jobs:
             else
               echo "::warning::$NAME is MISSING — dispatching a recovery run"
               if gh workflow run compass.yml -R "$GITHUB_REPOSITORY" \
-                   -f edition="$ED" -f send=true -f force=false -f source=watchdog; then
+                   -f edition="$ED" -f send=true -f force=false -f source=watchdog -f date="$TODAY"; then
                 STATE[$ED]="missing at $(now) CT; recovery run dispatched"
                 PENDING="$PENDING $ED"
               else

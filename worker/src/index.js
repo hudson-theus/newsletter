@@ -11,7 +11,10 @@
 // for the watchdog that checks them:
 //   - 08:15/08:45 and 13:15/13:45 CT it dispatches compass.yml (source=worker);
 //   - 09:20 and 14:20 CT it dispatches watchdog.yml for the edition that was
-//     just due, which verifies the shipped-marker, recovers a miss and alerts.
+//     just due, which verifies the shipped-marker and recovers a miss;
+//   - at the same moment it checks the marker ITSELF and pushes an alert to the
+//     owner's phone if it is missing. On 2026-12-30 GitHub had no runners to give:
+//     the edition, its retry and the watchdog all sat queued, and nothing said so.
 // GitHub's crons on both workflows remain as a last resort for a dead Worker.
 // The workflow writes a dated shipped-marker, so whichever run ships first wins
 // and the rest stand down.
@@ -24,14 +27,18 @@ const WATCHDOG = "watchdog.yml";
 // dispatch the watchdog; every other cron dispatches the edition.
 const WATCHDOG_CRONS = new Set(["20 14,15 * * *", "20 19,20 * * MON-FRI"]);
 
-/** Hour and weekday on the Chicago wall clock, which is what the editions key off. */
+/** Hour, weekday and date on the Chicago wall clock, which is what the editions key off. */
 function chicagoNow() {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Chicago",
     hour: "numeric", hour12: false, weekday: "short",
+    year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(new Date());
   const get = (t) => parts.find((p) => p.type === t)?.value;
-  return { hour: Number(get("hour")) % 24, weekday: get("weekday") };
+  return {
+    hour: Number(get("hour")) % 24, weekday: get("weekday"),
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+  };
 }
 
 /**
@@ -78,6 +85,93 @@ async function dispatch(workflow, inputs, token) {
   return `dispatched ${workflow} ${JSON.stringify(inputs)}`;
 }
 
+/** GET from this repo's Actions API, retried once. */
+async function actionsApi(path, token) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${REPO}/actions/${path}`, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "compass-trigger",
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+      return await res.json();
+    } catch (e) {
+      if (attempt === 2) throw e;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+}
+
+/** Push to the owner's phone. ALERT_URL is an ntfy topic URL (a Worker secret). */
+async function notify(env, title, body) {
+  console.error(`ALERT ${title}: ${body}`);
+  if (!env.ALERT_URL) {
+    throw new Error("ALERT_URL secret is not set, so the alert above was only logged");
+  }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(env.ALERT_URL, {
+        method: "POST",
+        // Header values must stay ASCII.
+        headers: { Title: title, Click: `https://github.com/${REPO}/actions` },
+        body,
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`alert push answered ${res.status}`);
+      return `alerted: ${title}`;
+    } catch (e) {
+      if (attempt === 2) throw e;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+}
+
+/**
+ * Did the edition ship? Runs here, not on GitHub, so it still answers when
+ * GitHub Actions is what broke. Alerts, with the reason, if it did not.
+ */
+async function verifyShipped(env, edition, date) {
+  const ed = edition.toUpperCase();
+  let runs;
+  try {
+    if (!env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN secret is not set");
+    const found = await actionsApi(`artifacts?name=compass-${edition}-${date}`, env.GITHUB_TOKEN);
+    if (found.artifacts.some((a) => !a.expired)) return `${edition} ${date} shipped`;
+    const list = await actionsApi(
+      "workflows/compass.yml/runs?event=workflow_dispatch&per_page=30", env.GITHUB_TOKEN);
+    // This edition's slots fired 35 and 65 minutes ago.
+    runs = list.workflow_runs.filter((r) => r.display_title === `COMPASS ${edition} · worker`
+      && Date.now() - Date.parse(r.created_at) < 3 * 3600 * 1000);
+  } catch (e) {
+    return notify(env, `COMPASS ${ed}: could not check`,
+      `Could not tell whether the ${date} edition shipped: ${e.message}. `
+      + "A 401 means the Worker's GitHub token expired.");
+  }
+  // A Worker run that succeeded without leaving a marker stood down on purpose:
+  // that is COMPASS_PAUSE. A run that tried to send and could not is a failure.
+  if (runs.some((r) => r.conclusion === "success")) {
+    return `${edition} ${date} not shipped, but its run stood down (paused) - no alert`;
+  }
+  let why;
+  if (!runs.length) {
+    why = "The Worker's dispatches created no run.";
+  } else if (runs.some((r) => r.status === "in_progress")) {
+    why = "A run is still working on it; it should send late by itself.";
+  } else if (runs.some((r) => r.status !== "completed")) {
+    why = "GitHub has not started the run (queued, no runner). It should send late by "
+      + "itself if GitHub recovers before midnight CT. Check githubstatus.com.";
+  } else {
+    why = `Every run ended without sending (${runs.map((r) => r.conclusion).join(", ")}). `
+      + "The watchdog will try a recovery run.";
+  }
+  return notify(env, `COMPASS ${ed} did not arrive`, `${date}: ${why}`);
+}
+
 async function run(env, cron) {
   const now = chicagoNow();
   const watchdog = WATCHDOG_CRONS.has(cron);
@@ -90,9 +184,11 @@ async function run(env, cron) {
   }
   // source=worker lets the workflow honour the COMPASS_PAUSE switch for this
   // trigger, and lets the watchdog tell a Worker dispatch from a manual one.
+  // date lets a run that GitHub starts on a later day stand down.
+  const { date } = now;
   const [workflow, inputs] = watchdog
-    ? [WATCHDOG, { edition }]
-    : [WORKFLOW, { edition, send: "true", force: "false", source: "worker" }];
+    ? [WATCHDOG, { edition, date }]
+    : [WORKFLOW, { edition, send: "true", force: "false", source: "worker", date }];
   // One retry. A single failed fetch must not cost an edition.
   try {
     return await dispatch(workflow, inputs, env.GITHUB_TOKEN);
@@ -103,8 +199,21 @@ async function run(env, cron) {
   }
 }
 
+/** The alert check for a watchdog slot; independent of whether the dispatch works. */
+async function check(env, cron) {
+  const now = chicagoNow();
+  const edition = WATCHDOG_CRONS.has(cron) ? watchdogDue(now) : null;
+  return edition ? verifyShipped(env, edition, now.date) : "no edition to verify";
+}
+
 export default {
   async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      check(env, event.cron).then(
+        (m) => console.log(m),
+        (e) => console.error(`COMPASS alert check FAILED: ${e.message}`),
+      ),
+    );
     ctx.waitUntil(
       run(env, event.cron).then(
         (m) => console.log(m),
@@ -133,6 +242,7 @@ export default {
       chicago: `${now.weekday} ${String(now.hour).padStart(2, "0")}:00`,
       edition_due: editionDue(now),
       token_configured: Boolean(env.GITHUB_TOKEN),
+      alert_configured: Boolean(env.ALERT_URL),
       fred_configured: Boolean(env.FRED_API_KEY),
       tiingo_configured: Boolean(env.TIINGO_TOKEN),
       repo: REPO,
