@@ -12,8 +12,8 @@
 //   - 08:15/08:45 and 13:15/13:45 CT it dispatches compass.yml (source=worker);
 //   - 09:20 and 14:20 CT it dispatches watchdog.yml for the edition that was
 //     just due, which verifies the shipped-marker and recovers a miss;
-//   - at the same moment it checks the marker ITSELF and pushes an alert to the
-//     owner's phone if it is missing. On 2026-12-30 GitHub had no runners to give:
+//   - at the same moment it checks the marker ITSELF and logs an error with the
+//     reason if it is missing. On 2026-12-30 GitHub had no runners to give:
 //     the edition, its retry and the watchdog all sat queued, and nothing said so.
 // GitHub's crons on both workflows remain as a last resort for a dead Worker.
 // The workflow writes a dated shipped-marker, so whichever run ships first wins
@@ -107,36 +107,11 @@ async function actionsApi(path, token) {
   }
 }
 
-/** Push to the owner's phone. ALERT_URL is an ntfy topic URL (a Worker secret). */
-async function notify(env, title, body) {
-  console.error(`ALERT ${title}: ${body}`);
-  if (!env.ALERT_URL) {
-    throw new Error("ALERT_URL secret is not set, so the alert above was only logged");
-  }
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const res = await fetch(env.ALERT_URL, {
-        method: "POST",
-        // Header values must stay ASCII.
-        headers: { Title: title, Click: `https://github.com/${REPO}/actions` },
-        body,
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!res.ok) throw new Error(`alert push answered ${res.status}`);
-      return `alerted: ${title}`;
-    } catch (e) {
-      if (attempt === 2) throw e;
-      await new Promise((r) => setTimeout(r, 5000));
-    }
-  }
-}
-
 /**
  * Did the edition ship? Runs here, not on GitHub, so it still answers when
- * GitHub Actions is what broke. Alerts, with the reason, if it did not.
+ * GitHub Actions is what broke. Logs an error, with the reason, if it did not.
  */
 async function verifyShipped(env, edition, date) {
-  const ed = edition.toUpperCase();
   let runs;
   try {
     if (!env.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN secret is not set");
@@ -148,14 +123,13 @@ async function verifyShipped(env, edition, date) {
     runs = list.workflow_runs.filter((r) => r.display_title === `COMPASS ${edition} · worker`
       && Date.now() - Date.parse(r.created_at) < 3 * 3600 * 1000);
   } catch (e) {
-    return notify(env, `COMPASS ${ed}: could not check`,
-      `Could not tell whether the ${date} edition shipped: ${e.message}. `
+    throw new Error(`could not tell whether ${edition} ${date} shipped: ${e.message}. `
       + "A 401 means the Worker's GitHub token expired.");
   }
   // A Worker run that succeeded without leaving a marker stood down on purpose:
   // that is COMPASS_PAUSE. A run that tried to send and could not is a failure.
   if (runs.some((r) => r.conclusion === "success")) {
-    return `${edition} ${date} not shipped, but its run stood down (paused) - no alert`;
+    return `${edition} ${date} not shipped, but its run stood down (paused)`;
   }
   let why;
   if (!runs.length) {
@@ -169,7 +143,7 @@ async function verifyShipped(env, edition, date) {
     why = `Every run ended without sending (${runs.map((r) => r.conclusion).join(", ")}). `
       + "The watchdog will try a recovery run.";
   }
-  return notify(env, `COMPASS ${ed} did not arrive`, `${date}: ${why}`);
+  throw new Error(`${edition} ${date} did not ship: ${why}`);
 }
 
 async function run(env, cron) {
@@ -199,7 +173,7 @@ async function run(env, cron) {
   }
 }
 
-/** The alert check for a watchdog slot; independent of whether the dispatch works. */
+/** The shipped check for a watchdog slot; independent of whether the dispatch works. */
 async function check(env, cron) {
   const now = chicagoNow();
   const edition = WATCHDOG_CRONS.has(cron) ? watchdogDue(now) : null;
@@ -211,7 +185,7 @@ export default {
     ctx.waitUntil(
       check(env, event.cron).then(
         (m) => console.log(m),
-        (e) => console.error(`COMPASS alert check FAILED: ${e.message}`),
+        (e) => console.error(`COMPASS MISSED EDITION CHECK: ${e.message}`),
       ),
     );
     ctx.waitUntil(
@@ -242,7 +216,6 @@ export default {
       chicago: `${now.weekday} ${String(now.hour).padStart(2, "0")}:00`,
       edition_due: editionDue(now),
       token_configured: Boolean(env.GITHUB_TOKEN),
-      alert_configured: Boolean(env.ALERT_URL),
       fred_configured: Boolean(env.FRED_API_KEY),
       tiingo_configured: Boolean(env.TIINGO_TOKEN),
       repo: REPO,

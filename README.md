@@ -46,8 +46,9 @@ last resort.
   can leave a run queued for hours; one that starts after midnight stands down
   instead of building the next day's edition.
 - **The Worker checks too.** At 09:20 and 14:20 CT it looks for the marker itself
-  and pushes a phone alert if it is missing (see *Alerts*), because the watchdog
-  runs on GitHub and is stuck whenever GitHub is.
+  and logs an error with the reason if it is missing (Cloudflare → Workers →
+  `compass-trigger` → Logs), because the watchdog runs on GitHub and is stuck
+  whenever GitHub is.
 - **The watchdog** (`watchdog.yml`) checks that today's marker exists. If it is
   missing, it dispatches a recovery run of `compass.yml` with `force=false` and
   `source=watchdog` (so the recovery still stands down if the edition shipped in
@@ -157,7 +158,6 @@ dispatches recovery runs and pushes the coverage commit.
 | Secret | Notes |
 |---|---|
 | `GITHUB_TOKEN` | A GitHub personal access token that can dispatch workflows on this repository (fine-grained: Actions read and write). It has the expiry chosen when it was created; when it lapses, the Worker's dispatches fail with 401, every edition falls to the late GitHub crons, and the watchdog stops running too. Late editions are the sign. |
-| `ALERT_URL` | An [ntfy](https://ntfy.sh) topic URL, `https://ntfy.sh/<topic>`, for the missed-edition push. Anyone who knows the topic can read and post to it, so make it long and random. Unset, alerts only reach the Worker's logs. |
 | `FRED_API_KEY` | A free key from fred.stlouisfed.org. The Worker serves `/fred?series=ID` to `market.py` for exactly five series, so the key never enters the repo or a workflow log. |
 | `TIINGO_TOKEN` | A free key from tiingo.com. The Worker's `/spy?src=tiingo` route uses it as SPY's third source, after Nasdaq through the Worker and Nasdaq direct. Optional: without it that route answers 503 and the chain ends at Nasdaq. |
 
@@ -173,13 +173,6 @@ SUBJECT BODY` writes an alert to the run itself: a warning annotation on the run
 page and a section in its step summary. Nothing is emailed and no GitHub issue is
 opened or commented on. A missing edition is noticed by its absence; the alerts
 are there to read in the Actions tab when working out why.
-
-**A missed edition also pushes to your phone.** The Worker sends it at 09:20 or
-14:20 CT through ntfy, with the reason: queued with no runner, still building,
-failed, never dispatched, or could not check. To set it up, install the ntfy app,
-subscribe to a long random topic, and from `worker/` run
-`npx wrangler secret put ALERT_URL` with `https://ntfy.sh/<topic>`. A paused
-newsletter (`COMPASS_PAUSE`) does not alert.
 
 Alerts are logged for: a missing or late edition, a recovery that did not ship, a
 marker that could not be checked (all from the watchdog); an edition that shipped
@@ -243,7 +236,7 @@ repository instead, it deploys on push, but only with **Root directory** set to
 Verify after deploying:
 
 - `GET https://compass-trigger.hudson-394.workers.dev/` reports the Chicago time,
-  which edition is due, and whether `GITHUB_TOKEN`, `ALERT_URL`, `FRED_API_KEY`
+  which edition is due, and whether `GITHUB_TOKEN`, `FRED_API_KEY`
   and `TIINGO_TOKEN` are set. It
   never dispatches anything.
 - `GET https://compass-trigger.hudson-394.workers.dev/fred?series=UNRATE` returns
