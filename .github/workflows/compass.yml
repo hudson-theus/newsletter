@@ -68,6 +68,10 @@ on:
         description: Who dispatched this (manual, worker or watchdog)
         type: string
         default: manual
+      date:
+        description: Chicago date this run is for, YYYY-MM-DD (blank = whenever it runs)
+        type: string
+        default: ''
 
 permissions:
   contents: write   # the section-coverage state commit
@@ -103,6 +107,7 @@ jobs:
           IN_SEND: ${{ inputs.send }}
           IN_FORCE: ${{ inputs.force }}
           IN_SOURCE: ${{ inputs.source }}
+          IN_DATE: ${{ inputs.date }}
           COMPASS_SEND: ${{ vars.COMPASS_SEND }}
           COMPASS_PAUSE: ${{ vars.COMPASS_PAUSE }}
         run: |
@@ -119,6 +124,14 @@ jobs:
           # unknown source stands down too rather than slipping past the switch.
           if [ "$SOURCE" != "manual" ] && [ "$COMPASS_PAUSE" = "true" ]; then
             echo "::notice::COMPASS_PAUSE is 'true' — $SOURCE run standing down."
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          # A run can sit queued for hours when GitHub has no runner to give it
+          # (2026-12-30: every PM run). One that starts on a later day than it was
+          # dispatched for would pose as that day's edition, so it stops here.
+          if [ -n "$IN_DATE" ] && [ "$IN_DATE" != "$TODAY" ]; then
+            echo "::warning::dispatched for $IN_DATE but started on $TODAY — too late, standing down."
             echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
@@ -224,6 +237,12 @@ jobs:
           NAME: ${{ needs.decide.outputs.artifact }}
         run: |
           set -euo pipefail
+          # This job queues for its own runner, so it can cross midnight after
+          # decide passed. Not even force: the send would hold until tomorrow.
+          if [ "$(TZ=America/Chicago date +%F)" != "$TODAY" ]; then
+            echo "::warning::the day changed while this $ED build for $TODAY was queued — standing down."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if [ "$FORCE" = "true" ]; then
             echo "force=true — building regardless of $NAME"; echo "go=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
@@ -517,6 +536,12 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT: ${{ secrets.RECIPIENT }}
         run: |
+          # publish.py dates the issue from the clock. Past midnight it would hold
+          # until tomorrow's send time under tomorrow's Message-ID.
+          if [ -n "$SEND" ] && [ "$(TZ=America/Chicago date +%F)" != "$TODAY" ]; then
+            echo "::error::midnight passed while building the $ED edition for $TODAY — not sending"
+            exit 1
+          fi
           python scripts/publish.py --edition "$ED" --send-at "$AT" ${SEND:+--send}
 
       # The artifact is the "already shipped" marker every other trigger stands
