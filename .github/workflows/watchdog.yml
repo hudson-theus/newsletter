@@ -83,7 +83,7 @@ jobs:
 
           # Queued past midnight: "today" is no longer the day it was sent to check,
           # and a recovery would build tomorrow's edition. The Worker's own check
-          # has already sent the alert. (paused=true also silences "Say so".)
+          # has already logged the miss. (paused=true also silences "Say so".)
           if [ -n "$IN_DATE" ] && [ "$IN_DATE" != "$TODAY" ]; then
             echo "::warning::dispatched for $IN_DATE but started on $TODAY — standing down."
             echo "paused=true" >> "$GITHUB_OUTPUT"; exit 0
